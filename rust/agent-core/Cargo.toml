@@ -61,7 +61,7 @@ tokio-util = { version = "0.7", features = ["codec", "io"] }
 http-body-util = "0.1"
 
 # Redis (optional distributed rate limiting)
-redis = { version = "0.24", features = ["aio", "tokio-comp", "connection-manager"] }
+redis = { version = "0.25", features = ["aio", "tokio-comp", "connection-manager"] }
 
 
 # Memory management
