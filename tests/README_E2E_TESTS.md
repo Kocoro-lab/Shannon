@@ -66,7 +66,7 @@ curl http://localhost:8000/health/live
 ## Quick Start
 
 ```bash
-cd /Users/wayland/Code_Ptmind/Shannon/tests
+cd tests
 
 # Run all tests
 ./run_all_e2e_tests.sh

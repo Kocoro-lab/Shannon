@@ -296,7 +296,7 @@ xcrun devicectl list devices
 
 # Example output:
 # Name            Identifier
-# ZHUO's iPhone   E5210789-6264-57C9-B0F9-9C8060EDBD11
+# My iPhone       00000000-0000-0000-0000-000000000000
 ```
 
 ---
