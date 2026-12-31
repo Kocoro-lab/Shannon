@@ -67,9 +67,9 @@ type Config struct {
 	// Path to the directory containing .rego policy files
 	Path string
 
-	// FailClosed determines behavior when policies can't be loaded
-	// true: deny all requests if policies fail to load
-	// false: allow all requests if policies fail to load (fail-open)
+	// FailClosed determines behavior on policy evaluation errors when policy enforcement is enabled
+	// true: deny requests on errors (default, fail-secure)
+	// false: allow on runtime evaluation errors only in dry-run mode (load failures always fail closed)
 	FailClosed bool
 
 	// Environment context for policy evaluation
@@ -82,30 +82,86 @@ type Config struct {
 	EmergencyKillSwitch bool
 }
 
-// LoadConfig loads policy configuration from environment variables
-func LoadConfig() *Config {
-	config := &Config{
-		Enabled:             getEnvBool("SHANNON_POLICY_ENABLED", false),
-		Mode:                Mode(getEnvString("SHANNON_POLICY_MODE", "off")),
-		Path:                getEnvString("SHANNON_POLICY_PATH", "/app/config/opa/policies"),
-		FailClosed:          getEnvBool("SHANNON_POLICY_FAIL_CLOSED", false),
+func defaultPolicyConfig() *Config {
+	return &Config{
+		Enabled:             false,
+		Mode:                ModeOff,
+		Path:                "/app/config/opa/policies",
+		FailClosed:          true,
 		Environment:         getEnvString("ENVIRONMENT", "dev"),
-		EmergencyKillSwitch: getEnvBool("SHANNON_POLICY_EMERGENCY_KILL_SWITCH", false),
+		EmergencyKillSwitch: false,
 		Canary: CanaryConfig{
-			Enabled:           getEnvBool("SHANNON_POLICY_CANARY_ENABLED", false),
-			EnforcePercentage: getEnvInt("SHANNON_POLICY_CANARY_ENFORCE_PERCENTAGE", 0),
-			EnforceUsers:      getEnvStringSlice("SHANNON_POLICY_CANARY_ENFORCE_USERS"),
-			EnforceAgents:     getEnvStringSlice("SHANNON_POLICY_CANARY_ENFORCE_AGENTS"),
-			DryRunUsers:       getEnvStringSlice("SHANNON_POLICY_CANARY_DRYRUN_USERS"),
+			Enabled:           false,
+			EnforcePercentage: 0,
+			EnforceUsers:      []string{},
+			EnforceAgents:     []string{},
+			DryRunUsers:       []string{},
 			SLOThresholds: SLOConfig{
-				MaxErrorRate:    getEnvFloat64("SHANNON_POLICY_SLO_MAX_ERROR_RATE", 5.0),
-				MaxLatencyP95:   getEnvFloat64("SHANNON_POLICY_SLO_MAX_LATENCY_P95", 5.0),
-				MaxLatencyP50:   getEnvFloat64("SHANNON_POLICY_SLO_MAX_LATENCY_P50", 1.0),
-				MinCacheHitRate: getEnvFloat64("SHANNON_POLICY_SLO_MIN_CACHE_HIT_RATE", 80.0),
+				MaxErrorRate:    5.0,
+				MaxLatencyP95:   5.0,
+				MaxLatencyP50:   1.0,
+				MinCacheHitRate: 80.0,
 			},
 		},
 	}
+}
 
+func hasEnv(key string) bool {
+	v, ok := os.LookupEnv(key)
+	return ok && strings.TrimSpace(v) != ""
+}
+
+// applyEnvOverrides applies explicitly set SHANNON_POLICY_* environment variables
+// onto config so explicit env overrides always take precedence over YAML/defaults.
+func applyEnvOverrides(config *Config) {
+	if hasEnv("SHANNON_POLICY_ENABLED") {
+		config.Enabled = getEnvBool("SHANNON_POLICY_ENABLED", config.Enabled)
+	}
+	if hasEnv("SHANNON_POLICY_MODE") {
+		config.Mode = Mode(getEnvString("SHANNON_POLICY_MODE", string(config.Mode)))
+	}
+	if hasEnv("SHANNON_POLICY_PATH") {
+		config.Path = getEnvString("SHANNON_POLICY_PATH", config.Path)
+	}
+	if hasEnv("SHANNON_POLICY_FAIL_CLOSED") {
+		config.FailClosed = getEnvBool("SHANNON_POLICY_FAIL_CLOSED", config.FailClosed)
+	}
+	if hasEnv("SHANNON_POLICY_ENVIRONMENT") {
+		config.Environment = getEnvString("SHANNON_POLICY_ENVIRONMENT", config.Environment)
+	}
+	if hasEnv("SHANNON_POLICY_EMERGENCY_KILL_SWITCH") {
+		config.EmergencyKillSwitch = getEnvBool("SHANNON_POLICY_EMERGENCY_KILL_SWITCH", config.EmergencyKillSwitch)
+	}
+	if hasEnv("SHANNON_POLICY_CANARY_ENABLED") {
+		config.Canary.Enabled = getEnvBool("SHANNON_POLICY_CANARY_ENABLED", config.Canary.Enabled)
+	}
+	if hasEnv("SHANNON_POLICY_CANARY_ENFORCE_PERCENTAGE") {
+		config.Canary.EnforcePercentage = getEnvInt("SHANNON_POLICY_CANARY_ENFORCE_PERCENTAGE", config.Canary.EnforcePercentage)
+	}
+	if hasEnv("SHANNON_POLICY_CANARY_ENFORCE_USERS") {
+		config.Canary.EnforceUsers = getEnvStringSlice("SHANNON_POLICY_CANARY_ENFORCE_USERS")
+	}
+	if hasEnv("SHANNON_POLICY_CANARY_ENFORCE_AGENTS") {
+		config.Canary.EnforceAgents = getEnvStringSlice("SHANNON_POLICY_CANARY_ENFORCE_AGENTS")
+	}
+	if hasEnv("SHANNON_POLICY_CANARY_DRYRUN_USERS") {
+		config.Canary.DryRunUsers = getEnvStringSlice("SHANNON_POLICY_CANARY_DRYRUN_USERS")
+	}
+	if hasEnv("SHANNON_POLICY_SLO_MAX_ERROR_RATE") {
+		config.Canary.SLOThresholds.MaxErrorRate = getEnvFloat64("SHANNON_POLICY_SLO_MAX_ERROR_RATE", config.Canary.SLOThresholds.MaxErrorRate)
+	}
+	if hasEnv("SHANNON_POLICY_SLO_MAX_LATENCY_P95") {
+		config.Canary.SLOThresholds.MaxLatencyP95 = getEnvFloat64("SHANNON_POLICY_SLO_MAX_LATENCY_P95", config.Canary.SLOThresholds.MaxLatencyP95)
+	}
+	if hasEnv("SHANNON_POLICY_SLO_MAX_LATENCY_P50") {
+		config.Canary.SLOThresholds.MaxLatencyP50 = getEnvFloat64("SHANNON_POLICY_SLO_MAX_LATENCY_P50", config.Canary.SLOThresholds.MaxLatencyP50)
+	}
+	if hasEnv("SHANNON_POLICY_SLO_MIN_CACHE_HIT_RATE") {
+		config.Canary.SLOThresholds.MinCacheHitRate = getEnvFloat64("SHANNON_POLICY_SLO_MIN_CACHE_HIT_RATE", config.Canary.SLOThresholds.MinCacheHitRate)
+	}
+}
+
+func normalizePolicyConfig(config *Config) {
 	// Validate and normalize mode
 	switch config.Mode {
 	case ModeOff, ModeDryRun, ModeEnforce:
@@ -121,14 +177,20 @@ func LoadConfig() *Config {
 	if config.Mode == ModeOff {
 		config.Enabled = false
 	}
+}
 
+// LoadConfig loads policy configuration from environment variables
+func LoadConfig() *Config {
+	config := defaultPolicyConfig()
+	applyEnvOverrides(config)
+	normalizePolicyConfig(config)
 	return config
 }
 
-// LoadConfigFromShannon creates policy configuration from Shannon config
+// LoadConfigFromShannon creates policy configuration from Shannon config.
+// Precedence: defaults -> Shannon YAML/map config -> explicitly set SHANNON_POLICY_* env vars.
 func LoadConfigFromShannon(shannonPolicy interface{}) *Config {
-	// Start with environment defaults as fallback
-	config := LoadConfig()
+	config := defaultPolicyConfig()
 
 	// Parse Shannon policy config if provided
 	if policyMap, ok := shannonPolicy.(map[string]interface{}); ok {
@@ -189,21 +251,9 @@ func LoadConfigFromShannon(shannonPolicy interface{}) *Config {
 		}
 	}
 
-	// Validate and normalize mode
-	switch config.Mode {
-	case ModeOff, ModeDryRun, ModeEnforce:
-		// Valid modes
-	case "":
-		config.Mode = ModeOff
-	default:
-		// Invalid mode, default to off
-		config.Mode = ModeOff
-	}
-
-	// If mode is off, disable the engine
-	if config.Mode == ModeOff {
-		config.Enabled = false
-	}
+	// Explicit SHANNON_POLICY_* environment variables take precedence over YAML/defaults
+	applyEnvOverrides(config)
+	normalizePolicyConfig(config)
 
 	return config
 }

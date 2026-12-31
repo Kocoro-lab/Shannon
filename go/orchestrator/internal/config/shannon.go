@@ -499,7 +499,7 @@ func DefaultShannonConfig() *ShannonConfig {
 			Enabled:     false,
 			Mode:        "off",
 			Path:        "/app/config/opa/policies",
-			FailClosed:  false,
+			FailClosed:  true,
 			Environment: "dev",
 			Audit: PolicyAuditConfig{
 				Enabled:         true,

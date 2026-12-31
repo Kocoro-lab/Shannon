@@ -203,7 +203,15 @@ func main() {
 			logger.Warn("Shannon config init failed", zap.Error(err))
 		} else {
 			logger.Info("Shannon configuration loaded successfully")
-			// Signal that config is available for dependent components
+
+			// Initialize policy engine BEFORE signaling cfgReady so no traffic or
+			// workflows can bypass policy enforcement, and abort startup on load failure.
+			shCfg := shannonCfgMgr.GetConfig()
+			if err := initializePolicyEngine(shCfg, configMgr, logger); err != nil {
+				logger.Fatal("Failed to initialize policy engine; aborting startup (fail-closed)", zap.Error(err))
+			}
+
+			// Signal that config and policy engine are available for dependent components
 			close(cfgReady)
 
 			// Register pricing validator and hot-reload handler for models.yaml
@@ -214,21 +222,7 @@ func main() {
 				return nil
 			})
 
-			// Initialize policy engine from Shannon configuration
-			if shCfg := shannonCfgMgr.GetConfig(); shCfg != nil {
-				if err := activities.InitializePolicyEngineFromShannonConfig(&shCfg.Policy); err != nil {
-					logger.Warn("Failed to initialize policy engine from Shannon config", zap.Error(err))
-				} else {
-					// Register policy reload handler for .rego file changes
-					if engine := activities.GetPolicyEngine(); engine != nil {
-						configMgr.RegisterPolicyHandler(func() error {
-							logger.Info("Reloading policy engine due to .rego file change")
-							return engine.LoadPolicies()
-						})
-						logger.Info("Policy reload handler registered for .rego files")
-					}
-				}
-
+			if shCfg != nil {
 				// Initialize embedding service and vectordb from Shannon config
 				{
 					// Embeddings - prefer new Embeddings config, fall back to Vector config
@@ -332,20 +326,6 @@ func main() {
 					// Configure streaming ring capacity from config
 					if shCfg.Streaming.RingCapacity > 0 {
 						streaming.Configure(shCfg.Streaming.RingCapacity)
-					}
-				}
-			} else {
-				// Fallback to environment variables if Shannon config not available
-				if err := activities.InitializePolicyEngine(); err != nil {
-					logger.Warn("Failed to initialize policy engine from environment", zap.Error(err))
-				} else {
-					// Register policy reload handler for .rego file changes
-					if engine := activities.GetPolicyEngine(); engine != nil {
-						configMgr.RegisterPolicyHandler(func() error {
-							logger.Info("Reloading policy engine due to .rego file change")
-							return engine.LoadPolicies()
-						})
-						logger.Info("Policy reload handler registered for .rego files (env fallback)")
 					}
 				}
 			}
@@ -835,6 +815,39 @@ func main() {
 	// Config manager runs async and will stop when context is cancelled
 
 	return
+}
+
+// initializePolicyEngine initializes the global policy engine from Shannon config (or env fallback)
+// and registers the .rego hot-reload handler when configMgr is provided.
+// Returns an error whenever an enabled policy engine fails to load policies so startup fails closed.
+func initializePolicyEngine(shCfg *cfg.ShannonConfig, configMgr *cfg.ConfigManager, logger *zap.Logger) error {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
+	var err error
+	if shCfg != nil {
+		err = activities.InitializePolicyEngineFromShannonConfig(&shCfg.Policy)
+	} else {
+		err = activities.InitializePolicyEngine()
+	}
+	if err != nil {
+		return err
+	}
+
+	if configMgr != nil && activities.GetPolicyEngine() != nil {
+		configMgr.RegisterPolicyHandler(func() error {
+			engine := activities.GetPolicyEngine()
+			if engine == nil {
+				return fmt.Errorf("policy engine not initialized")
+			}
+			logger.Info("Reloading policy engine due to .rego file change")
+			return engine.LoadPolicies()
+		})
+		logger.Info("Policy reload handler registered for .rego files")
+	}
+
+	return nil
 }
 
 func getEnvOrDefault(key, defaultValue string) string {
