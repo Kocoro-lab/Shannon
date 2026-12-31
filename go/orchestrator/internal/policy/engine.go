@@ -82,48 +82,158 @@ type Decision struct {
 	AuditTags     map[string]string `json:"audit_tags,omitempty"`
 }
 
-// OPAEngine implements the Engine interface using OPA rego
-type OPAEngine struct {
-	config   *Config
-	logger   *zap.Logger
-	compiled *rego.PreparedEvalQuery
-	enabled  bool
-	// simple in-memory LRU cache for decisions
-	cache *decisionCache
+// EngineState represents the lifecycle state of the policy engine
+type EngineState int
+
+const (
+	// StateUninitialized is the zero value and is treated as fail-closed.
+	StateUninitialized EngineState = iota
+	// StateDisabled means policy enforcement was explicitly disabled via configuration.
+	StateDisabled
+	// StateReady means policies were loaded and compiled successfully.
+	StateReady
+	// StateFailed means policy enforcement is enabled, but policies failed to load or compile.
+	StateFailed
+)
+
+// String returns a human-readable name for the engine state
+func (s EngineState) String() string {
+	switch s {
+	case StateDisabled:
+		return "disabled"
+	case StateReady:
+		return "ready"
+	case StateFailed:
+		return "failed"
+	default:
+		return "uninitialized"
+	}
 }
 
-// NewOPAEngine creates a new OPA-based policy engine
+// OPAEngine implements the Engine interface using OPA rego
+type OPAEngine struct {
+	mu        sync.RWMutex
+	config    *Config
+	logger    *zap.Logger
+	compiled  *rego.PreparedEvalQuery
+	policyGen uint64
+	state     EngineState
+	loadErr   error
+	enabled   bool
+	// simple in-memory LRU cache for decisions
+	cache *decisionCache
+	// optional test hook invoked after evaluation and before caching a decision
+	beforeCacheSet func()
+}
+
+func (e *OPAEngine) log() *zap.Logger {
+	if e != nil && e.logger != nil {
+		return e.logger
+	}
+	return zap.NewNop()
+}
+
+// NewOPAEngine creates a new OPA-based policy engine.
+// When policy enforcement is explicitly disabled (Enabled=false or Mode=ModeOff),
+// it returns an engine in StateDisabled that allows requests.
+// When policy enforcement is enabled and policies fail to load or compile, it fails
+// closed and returns an error instead of silently disabling enforcement.
 func NewOPAEngine(config *Config, logger *zap.Logger) (*OPAEngine, error) {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	if config == nil {
+		return nil, fmt.Errorf("policy configuration is nil")
+	}
+
+	if !config.Enabled || config.Mode == ModeOff {
+		return &OPAEngine{
+			config:  config,
+			logger:  logger,
+			state:   StateDisabled,
+			enabled: false,
+			cache:   newDecisionCache(1000, 5*time.Minute), // 1K entries, 5min TTL
+		}, nil
+	}
+
 	engine := &OPAEngine{
 		config:  config,
 		logger:  logger,
-		enabled: config.Enabled && config.Mode != ModeOff,
+		state:   StateFailed, // Fail closed until policies load and compile cleanly
+		enabled: true,
 		cache:   newDecisionCache(1000, 5*time.Minute), // 1K entries, 5min TTL
 	}
 
-	if engine.enabled {
-		if err := engine.LoadPolicies(); err != nil {
-			if config.FailClosed {
-				return nil, fmt.Errorf("failed to load policies in fail-closed mode: %w", err)
-			}
-			logger.Warn("Failed to load policies, running in fail-open mode", zap.Error(err))
-			engine.enabled = false
-		}
+	if err := engine.LoadPolicies(); err != nil {
+		logger.Error("Failed to load policies; policy engine failing closed",
+			zap.Error(err),
+			zap.String("path", config.Path),
+			zap.String("mode", string(config.Mode)),
+			zap.Bool("fail_closed", config.FailClosed),
+		)
+		return nil, fmt.Errorf("failed to load policies: %w", err)
 	}
 
 	return engine, nil
 }
 
-// LoadPolicies loads and compiles all policy files from the configured directory
+// NewFailedEngine constructs an OPAEngine in StateFailed so callers that cannot
+// abort immediately still fail closed on every evaluation instead of holding nil.
+func NewFailedEngine(config *Config, logger *zap.Logger, loadErr error) *OPAEngine {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	if config == nil {
+		config = &Config{
+			Enabled:    true,
+			Mode:       ModeEnforce,
+			FailClosed: true,
+		}
+	}
+	return &OPAEngine{
+		config:  config,
+		logger:  logger,
+		state:   StateFailed,
+		loadErr: loadErr,
+		enabled: true,
+		cache:   newDecisionCache(1000, 5*time.Minute),
+	}
+}
+
+// LoadPolicies loads and compiles all policy files from the configured directory.
+// If a reload fails while a previously compiled policy is active, the last known-good
+// policy is preserved. If no policy has been loaded yet, the engine stays in StateFailed.
 func (e *OPAEngine) LoadPolicies() error {
-	if !e.config.Enabled {
+	if e == nil {
+		return fmt.Errorf("policy engine is nil")
+	}
+
+	e.mu.RLock()
+	cfg := e.config
+	e.mu.RUnlock()
+
+	if cfg == nil {
+		return fmt.Errorf("policy configuration is nil")
+	}
+	if !cfg.Enabled || cfg.Mode == ModeOff {
 		return nil
+	}
+
+	logger := e.log()
+	recordLoadFailure := func(loadErr error) {
+		e.mu.Lock()
+		if e.compiled == nil {
+			e.state = StateFailed
+			e.loadErr = loadErr
+		}
+		e.mu.Unlock()
+		RecordError("policy_load", string(cfg.Mode))
 	}
 
 	policies := make(map[string]string)
 
 	// Load all .rego files from the policy directory
-	err := filepath.Walk(e.config.Path, func(path string, info os.FileInfo, err error) error {
+	err := filepath.Walk(cfg.Path, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -135,11 +245,11 @@ func (e *OPAEngine) LoadPolicies() error {
 			}
 
 			// Use relative path as module name
-			relPath, _ := filepath.Rel(e.config.Path, path)
+			relPath, _ := filepath.Rel(cfg.Path, path)
 			moduleName := strings.TrimSuffix(relPath, ".rego")
 			policies[moduleName] = string(content)
 
-			e.logger.Debug("Loaded policy file",
+			logger.Debug("Loaded policy file",
 				zap.String("path", path),
 				zap.String("module", moduleName),
 			)
@@ -149,15 +259,16 @@ func (e *OPAEngine) LoadPolicies() error {
 	})
 
 	if err != nil {
-		return fmt.Errorf("failed to walk policy directory: %w", err)
+		loadErr := fmt.Errorf("failed to walk policy directory: %w", err)
+		recordLoadFailure(loadErr)
+		return loadErr
 	}
 
 	if len(policies) == 0 {
-		e.logger.Warn("No policy files found", zap.String("path", e.config.Path))
-		if e.config.FailClosed {
-			return fmt.Errorf("no policies found in fail-closed mode")
-		}
-		return nil
+		logger.Error("No policy files found", zap.String("path", cfg.Path))
+		loadErr := fmt.Errorf("no policy files found in %s", cfg.Path)
+		recordLoadFailure(loadErr)
+		return loadErr
 	}
 
 	// Compile policies
@@ -173,23 +284,33 @@ func (e *OPAEngine) LoadPolicies() error {
 
 	compiled, err := regoBuilder.PrepareForEval(context.Background())
 	if err != nil {
-		return fmt.Errorf("failed to compile policies: %w", err)
+		loadErr := fmt.Errorf("failed to compile policies: %w", err)
+		recordLoadFailure(loadErr)
+		return loadErr
 	}
 
+	e.mu.Lock()
 	e.compiled = &compiled
+	e.policyGen++
+	e.state = StateReady
+	e.loadErr = nil
+	if e.cache != nil {
+		e.cache.Clear()
+	}
+	e.mu.Unlock()
 
-	e.logger.Info("Policies loaded and compiled successfully",
+	logger.Info("Policies loaded and compiled successfully",
 		zap.Int("policy_count", len(policies)),
 		zap.String("decision_query", "data.shannon.task.decision"),
 	)
 
 	// Record policy load metrics
-	RecordPolicyLoad(e.config.Path, len(policies), float64(time.Now().Unix()))
+	RecordPolicyLoad(cfg.Path, len(policies), float64(time.Now().Unix()))
 
 	// Record policy version for tracking deployments
 	versionHash := e.calculatePolicyVersion(policies)
 	loadTimestamp := fmt.Sprintf("%d", time.Now().Unix())
-	RecordPolicyVersion(e.config.Path, versionHash, loadTimestamp)
+	RecordPolicyVersion(cfg.Path, versionHash, loadTimestamp)
 
 	return nil
 }
@@ -198,61 +319,147 @@ func (e *OPAEngine) LoadPolicies() error {
 func (e *OPAEngine) Evaluate(ctx context.Context, input *PolicyInput) (*Decision, error) {
 	startTime := time.Now()
 
-	// Default decision based on configuration
-	defaultDecision := &Decision{
-		Allow:  !e.config.FailClosed, // fail-open allows by default, fail-closed denies
-		Reason: "policy engine disabled or no policies loaded",
-		AuditTags: map[string]string{
-			"policy_enabled": fmt.Sprintf("%t", e.enabled),
-			"mode":           string(e.config.Mode),
-		},
+	// Nil receiver must always fail closed
+	if e == nil {
+		return &Decision{
+			Allow:  false,
+			Reason: "policy engine unavailable (nil)",
+			AuditTags: map[string]string{
+				"policy_enabled": "false",
+				"policy_state":   "nil",
+			},
+		}, nil
 	}
 
-	if !e.enabled || e.compiled == nil {
-		e.logger.Debug("Policy evaluation skipped",
-			zap.Bool("enabled", e.enabled),
-			zap.Bool("compiled", e.compiled != nil),
+	e.mu.RLock()
+	state := e.state
+	compiled := e.compiled
+	gen := e.policyGen
+	loadErr := e.loadErr
+	cfg := e.config
+	beforeCacheSet := e.beforeCacheSet
+	e.mu.RUnlock()
+
+	logger := e.log()
+
+	// Explicitly disabled via configuration (Enabled: false or ModeOff)
+	if state == StateDisabled {
+		mode := ""
+		if cfg != nil {
+			mode = string(cfg.Mode)
+		}
+		logger.Debug("Policy evaluation skipped (explicitly disabled)")
+		return &Decision{
+			Allow:  true,
+			Reason: "policy engine disabled",
+			AuditTags: map[string]string{
+				"policy_enabled": "false",
+				"policy_state":   StateDisabled.String(),
+				"mode":           mode,
+			},
+		}, nil
+	}
+
+	// Enabled (or uninitialized) engine without compiled policies must always fail closed
+	if state != StateReady || compiled == nil || cfg == nil {
+		reason := "policy engine not initialized"
+		if state == StateFailed {
+			reason = "policy engine failed to load policies"
+			if loadErr != nil {
+				reason = fmt.Sprintf("policy engine failed to load policies: %v", loadErr)
+			}
+		}
+		mode := ""
+		if cfg != nil {
+			mode = string(cfg.Mode)
+		}
+		logger.Error("Policy evaluation denied because policies are not loaded",
+			zap.String("state", state.String()),
+			zap.String("reason", reason),
 		)
-		return defaultDecision, nil
+		RecordError("policy_not_loaded", mode)
+		return &Decision{
+			Allow:  false,
+			Reason: reason,
+			AuditTags: map[string]string{
+				"policy_enabled": "true",
+				"policy_state":   state.String(),
+				"mode":           mode,
+			},
+		}, nil
+	}
+
+	if input == nil {
+		return &Decision{
+			Allow:  false,
+			Reason: "policy input is nil",
+			AuditTags: map[string]string{
+				"policy_enabled": "true",
+				"policy_state":   state.String(),
+				"mode":           string(cfg.Mode),
+			},
+		}, fmt.Errorf("policy input is nil")
 	}
 
 	// Try cache first
-	if d, ok := e.cache.Get(input); ok {
-		// Record cache hit metrics
-		RecordCacheHit(string(e.config.Mode))
-		RecordSLOLatency(string(e.config.Mode), true, time.Since(startTime).Seconds())
-		return d, nil
+	if e.cache != nil {
+		if d, ok := e.cache.Get(input); ok {
+			// Record cache hit metrics
+			RecordCacheHit(string(cfg.Mode))
+			RecordSLOLatency(string(cfg.Mode), true, time.Since(startTime).Seconds())
+			return d, nil
+		}
 	}
 
 	// Record cache miss
-	RecordCacheMiss(string(e.config.Mode))
+	RecordCacheMiss(string(cfg.Mode))
 
 	// Convert input to map for OPA
 	inputMap, err := e.inputToMap(input)
 	if err != nil {
-		e.logger.Error("Failed to convert input to map", zap.Error(err))
+		logger.Error("Failed to convert input to map", zap.Error(err))
 		// Record conversion error
-		RecordSLOError("input_conversion", string(e.config.Mode))
-		RecordError("input_conversion", string(e.config.Mode))
+		RecordSLOError("input_conversion", string(cfg.Mode))
+		RecordError("input_conversion", string(cfg.Mode))
 
-		if e.config.FailClosed {
+		effectiveMode := e.determineEffectiveMode(input)
+		if cfg.FailClosed || effectiveMode != ModeDryRun {
 			return &Decision{Allow: false, Reason: "input conversion failed"}, err
 		}
-		return defaultDecision, nil
+		return &Decision{
+			Allow:  true,
+			Reason: "DRY-RUN: input conversion failed (fail-open)",
+			AuditTags: map[string]string{
+				"policy_enabled": "true",
+				"policy_state":   state.String(),
+				"mode":           string(cfg.Mode),
+				"effective_mode": string(effectiveMode),
+			},
+		}, nil
 	}
 
 	// Evaluate policy
-	results, err := e.compiled.Eval(ctx, rego.EvalInput(inputMap))
+	results, err := compiled.Eval(ctx, rego.EvalInput(inputMap))
 	if err != nil {
-		e.logger.Error("Policy evaluation failed", zap.Error(err))
+		logger.Error("Policy evaluation failed", zap.Error(err))
 		// Record evaluation error
-		RecordSLOError("policy_evaluation", string(e.config.Mode))
-		RecordError("policy_evaluation", string(e.config.Mode))
+		RecordSLOError("policy_evaluation", string(cfg.Mode))
+		RecordError("policy_evaluation", string(cfg.Mode))
 
-		if e.config.FailClosed {
+		effectiveMode := e.determineEffectiveMode(input)
+		if cfg.FailClosed || effectiveMode != ModeDryRun {
 			return &Decision{Allow: false, Reason: "policy evaluation error"}, err
 		}
-		return defaultDecision, nil
+		return &Decision{
+			Allow:  true,
+			Reason: "DRY-RUN: policy evaluation error (fail-open)",
+			AuditTags: map[string]string{
+				"policy_enabled": "true",
+				"policy_state":   state.String(),
+				"mode":           string(cfg.Mode),
+				"effective_mode": string(effectiveMode),
+			},
+		}, nil
 	}
 
 	// Parse results
@@ -267,7 +474,7 @@ func (e *OPAEngine) Evaluate(ctx context.Context, input *PolicyInput) (*Decision
 	duration := time.Since(startTime)
 	e.recordComprehensiveMetrics(input, &originalDecision, decision, effectiveMode, duration)
 
-	e.logger.Debug("Policy evaluated",
+	logger.Debug("Policy evaluated",
 		zap.Bool("allow", decision.Allow),
 		zap.String("reason", decision.Reason),
 		zap.Duration("duration", duration),
@@ -276,21 +483,69 @@ func (e *OPAEngine) Evaluate(ctx context.Context, input *PolicyInput) (*Decision
 		zap.String("effective_mode", string(effectiveMode)),
 	)
 
-	// Store in cache
-	e.cache.Set(input, decision)
+	if beforeCacheSet != nil {
+		beforeCacheSet()
+	}
+
+	// Store in cache only if policies have not been reloaded since this evaluation began.
+	// Holding e.mu.RLock prevents LoadPolicies (which holds e.mu.Lock while incrementing
+	// policyGen and calling cache.Clear) from clearing between the check and Set.
+	if e.cache != nil {
+		e.mu.RLock()
+		if e.policyGen == gen {
+			e.cache.Set(input, decision)
+		}
+		e.mu.RUnlock()
+	}
 	return decision, nil
 }
 
-// IsEnabled returns whether the policy engine is enabled and ready
+// IsEnabled returns whether policy enforcement is active (ready, failed, or uninitialized).
+// Only an engine explicitly constructed in StateDisabled returns false.
 func (e *OPAEngine) IsEnabled() bool {
-	return e.enabled && e.compiled != nil
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.state != StateDisabled
+}
+
+// State returns the current lifecycle state of the engine.
+func (e *OPAEngine) State() EngineState {
+	if e == nil {
+		return StateUninitialized
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.state
 }
 
 // Environment returns the configured environment for the engine
-func (e *OPAEngine) Environment() string { return e.config.Environment }
+func (e *OPAEngine) Environment() string {
+	if e == nil {
+		return ""
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.config == nil {
+		return ""
+	}
+	return e.config.Environment
+}
 
 // Mode returns the configured enforcement mode for the engine
-func (e *OPAEngine) Mode() Mode { return e.config.Mode }
+func (e *OPAEngine) Mode() Mode {
+	if e == nil {
+		return ModeOff
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.config == nil {
+		return ModeOff
+	}
+	return e.config.Mode
+}
 
 // inputToMap converts PolicyInput to a map for OPA evaluation
 func (e *OPAEngine) inputToMap(input *PolicyInput) (map[string]interface{}, error) {
@@ -320,7 +575,7 @@ func (e *OPAEngine) parseResults(results rego.ResultSet, input *PolicyInput) *De
 	}
 
 	if len(results) == 0 {
-		e.logger.Debug("No policy results returned")
+		e.log().Debug("No policy results returned")
 		return decision
 	}
 
@@ -455,14 +710,27 @@ func (c *decisionCache) Stats() (hits, misses int64) {
 	return atomic.LoadInt64(&c.hits), atomic.LoadInt64(&c.misses)
 }
 
+// Clear removes all cached policy decisions (used after policy hot-reload)
+func (c *decisionCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.list.Init()
+	c.m = make(map[string]*list.Element)
+}
+
 // --- Canary Enforcement Implementation ---
 
 // determineEffectiveMode determines the effective enforcement mode for a specific request
 // based on canary configuration, emergency controls, and rollout rules
 func (e *OPAEngine) determineEffectiveMode(input *PolicyInput) Mode {
+	logger := e.log()
+
 	// Emergency kill switch overrides everything - forces dry-run
 	if e.config.EmergencyKillSwitch {
-		e.logger.Debug("Emergency kill switch active - forcing dry-run mode",
+		logger.Debug("Emergency kill switch active - forcing dry-run mode",
 			zap.String("user_id", input.UserID),
 			zap.String("agent_id", input.AgentID),
 		)
@@ -477,7 +745,7 @@ func (e *OPAEngine) determineEffectiveMode(input *PolicyInput) Mode {
 	// Check explicit dry-run user overrides (these always get dry-run)
 	for _, dryRunUser := range e.config.Canary.DryRunUsers {
 		if input.UserID == dryRunUser {
-			e.logger.Debug("User in dry-run override list",
+			logger.Debug("User in dry-run override list",
 				zap.String("user_id", input.UserID),
 			)
 			return ModeDryRun
@@ -487,7 +755,7 @@ func (e *OPAEngine) determineEffectiveMode(input *PolicyInput) Mode {
 	// Check explicit enforce user overrides (these always get enforce mode)
 	for _, enforceUser := range e.config.Canary.EnforceUsers {
 		if input.UserID == enforceUser {
-			e.logger.Debug("User in enforce list - using enforce mode",
+			logger.Debug("User in enforce list - using enforce mode",
 				zap.String("user_id", input.UserID),
 			)
 			return ModeEnforce
@@ -497,7 +765,7 @@ func (e *OPAEngine) determineEffectiveMode(input *PolicyInput) Mode {
 	// Check explicit enforce agent overrides (these always get enforce mode)
 	for _, enforceAgent := range e.config.Canary.EnforceAgents {
 		if input.AgentID == enforceAgent {
-			e.logger.Debug("Agent in enforce list - using enforce mode",
+			logger.Debug("Agent in enforce list - using enforce mode",
 				zap.String("agent_id", input.AgentID),
 			)
 			return ModeEnforce
@@ -511,7 +779,7 @@ func (e *OPAEngine) determineEffectiveMode(input *PolicyInput) Mode {
 		percentage := int(hash % 100)
 
 		if percentage < e.config.Canary.EnforcePercentage {
-			e.logger.Debug("Request selected for enforce mode via percentage rollout",
+			logger.Debug("Request selected for enforce mode via percentage rollout",
 				zap.String("user_id", input.UserID),
 				zap.String("agent_id", input.AgentID),
 				zap.Int("percentage", percentage),
@@ -520,7 +788,7 @@ func (e *OPAEngine) determineEffectiveMode(input *PolicyInput) Mode {
 			return ModeEnforce
 		}
 
-		e.logger.Debug("Request selected for dry-run mode via percentage rollout",
+		logger.Debug("Request selected for dry-run mode via percentage rollout",
 			zap.String("user_id", input.UserID),
 			zap.String("agent_id", input.AgentID),
 			zap.Int("percentage", percentage),
@@ -534,6 +802,8 @@ func (e *OPAEngine) determineEffectiveMode(input *PolicyInput) Mode {
 
 // applyModeToDecision applies the effective enforcement mode to the policy decision
 func (e *OPAEngine) applyModeToDecision(decision *Decision, effectiveMode Mode, input *PolicyInput) *Decision {
+	logger := e.log()
+
 	// Add audit tags for tracking
 	if decision.AuditTags == nil {
 		decision.AuditTags = make(map[string]string)
@@ -545,7 +815,7 @@ func (e *OPAEngine) applyModeToDecision(decision *Decision, effectiveMode Mode, 
 	switch effectiveMode {
 	case ModeEnforce:
 		// In enforce mode, respect the policy decision as-is
-		e.logger.Debug("Enforcing policy decision",
+		logger.Debug("Enforcing policy decision",
 			zap.Bool("allow", decision.Allow),
 			zap.String("reason", decision.Reason),
 			zap.String("user_id", input.UserID),
@@ -565,7 +835,7 @@ func (e *OPAEngine) applyModeToDecision(decision *Decision, effectiveMode Mode, 
 		}
 
 		// Log dry-run decision for analysis
-		e.logger.Info("Dry-run policy evaluation",
+		logger.Info("Dry-run policy evaluation",
 			zap.Bool("would_allow", originalDecision.Allow),
 			zap.Bool("actual_allow", decision.Allow),
 			zap.String("original_reason", originalDecision.Reason),
@@ -578,17 +848,17 @@ func (e *OPAEngine) applyModeToDecision(decision *Decision, effectiveMode Mode, 
 
 	case ModeOff:
 		// Engine should be disabled if mode is off, but handle gracefully
-		decision.Allow = !e.config.FailClosed
+		decision.Allow = true
 		decision.Reason = "policy engine disabled"
 		return decision
 
 	default:
-		// Unknown mode, default to safe behavior
-		e.logger.Warn("Unknown effective mode, defaulting to dry-run",
+		// Unknown mode must fail closed
+		logger.Error("Unknown effective mode, denying request (fail-closed)",
 			zap.String("mode", string(effectiveMode)),
 		)
-		decision.Allow = true
-		decision.Reason = fmt.Sprintf("unknown mode %s, defaulting to allow", effectiveMode)
+		decision.Allow = false
+		decision.Reason = fmt.Sprintf("unknown policy mode %q - denying (fail-closed)", effectiveMode)
 		return decision
 	}
 }

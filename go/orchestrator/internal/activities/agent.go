@@ -504,13 +504,19 @@ func sanitizeToolReflectedMap(reflected reflect.Value, logger *zap.Logger) map[s
 	return sanitized
 }
 
-// InitializePolicyEngine initializes the global policy engine
-func InitializePolicyEngine() error {
-	config := policy.LoadConfig()
-	logger := zap.L()
+// initPolicyEngineWithConfig initializes the global policy engine with fail-closed semantics.
+// If policy loading fails when enforcement is enabled, a failed-state engine is installed
+// before returning the error so callers never silently bypass authorization via a nil engine.
+func initPolicyEngineWithConfig(policyConfig *policy.Config, logger *zap.Logger, logMessage string) error {
+	if logger == nil {
+		logger = zap.L()
+	}
 
-	engine, err := policy.NewOPAEngine(config, logger)
+	engine, err := policy.NewOPAEngine(policyConfig, logger)
 	if err != nil {
+		policyEngineMu.Lock()
+		policyEngine = policy.NewFailedEngine(policyConfig, logger, err)
+		policyEngineMu.Unlock()
 		return fmt.Errorf("failed to create policy engine: %w", err)
 	}
 
@@ -518,42 +524,35 @@ func InitializePolicyEngine() error {
 	policyEngine = engine
 	policyEngineMu.Unlock()
 
-	logger.Info("Policy engine initialized",
+	logger.Info(logMessage,
 		zap.Bool("enabled", engine.IsEnabled()),
-		zap.String("mode", string(config.Mode)),
-		zap.String("path", config.Path),
+		zap.String("mode", string(policyConfig.Mode)),
+		zap.String("path", policyConfig.Path),
+		zap.Bool("fail_closed", policyConfig.FailClosed),
+		zap.String("environment", policyConfig.Environment),
 	)
 
 	return nil
+}
+
+// InitializePolicyEngine initializes the global policy engine
+func InitializePolicyEngine() error {
+	cfg := policy.LoadConfig()
+	return initPolicyEngineWithConfig(cfg, zap.L(), "Policy engine initialized")
 }
 
 // InitializePolicyEngineFromConfig initializes the global policy engine from Shannon config
 func InitializePolicyEngineFromConfig(shannonPolicyConfig interface{}) error {
-	config := policy.LoadConfigFromShannon(shannonPolicyConfig)
-	logger := zap.L()
-
-	engine, err := policy.NewOPAEngine(config, logger)
-	if err != nil {
-		return fmt.Errorf("failed to create policy engine: %w", err)
-	}
-
-	policyEngineMu.Lock()
-	policyEngine = engine
-	policyEngineMu.Unlock()
-
-	logger.Info("Policy engine initialized from Shannon config",
-		zap.Bool("enabled", engine.IsEnabled()),
-		zap.String("mode", string(config.Mode)),
-		zap.String("path", config.Path),
-		zap.Bool("fail_closed", config.FailClosed),
-		zap.String("environment", config.Environment),
-	)
-
-	return nil
+	cfg := policy.LoadConfigFromShannon(shannonPolicyConfig)
+	return initPolicyEngineWithConfig(cfg, zap.L(), "Policy engine initialized from Shannon config")
 }
 
 // InitializePolicyEngineFromShannonConfig initializes from typed Shannon config
 func InitializePolicyEngineFromShannonConfig(shannonPolicyConfig *config.PolicyConfig) error {
+	if shannonPolicyConfig == nil {
+		return InitializePolicyEngine()
+	}
+
 	// Convert Shannon config to map format that LoadConfigFromShannon expects
 	shannonPolicyMap := map[string]interface{}{
 		"enabled":     shannonPolicyConfig.Enabled,
@@ -566,27 +565,14 @@ func InitializePolicyEngineFromShannonConfig(shannonPolicyConfig *config.PolicyC
 	// Use LoadConfigFromShannon which properly merges environment variables
 	// This ensures emergency kill-switch and canary settings from env vars work
 	policyConfig := policy.LoadConfigFromShannon(shannonPolicyMap)
+	return initPolicyEngineWithConfig(policyConfig, zap.L(), "Policy engine initialized from Shannon config")
+}
 
-	logger := zap.L()
-
-	engine, err := policy.NewOPAEngine(policyConfig, logger)
-	if err != nil {
-		return fmt.Errorf("failed to create policy engine: %w", err)
-	}
-
+// SetPolicyEngine sets the global policy engine instance (primarily for testing and wiring)
+func SetPolicyEngine(engine policy.Engine) {
 	policyEngineMu.Lock()
 	policyEngine = engine
 	policyEngineMu.Unlock()
-
-	logger.Info("Policy engine initialized from Shannon config",
-		zap.Bool("enabled", engine.IsEnabled()),
-		zap.String("mode", string(policyConfig.Mode)),
-		zap.String("path", policyConfig.Path),
-		zap.Bool("fail_closed", policyConfig.FailClosed),
-		zap.String("environment", policyConfig.Environment),
-	)
-
-	return nil
 }
 
 // GetPolicyEngine returns the global policy engine instance
@@ -597,14 +583,17 @@ func GetPolicyEngine() policy.Engine {
 }
 
 // evaluateAgentPolicy builds policy input and evaluates the agent execution request
-func evaluateAgentPolicy(ctx context.Context, input AgentExecutionInput, logger *zap.Logger) (*policy.Decision, error) {
+func evaluateAgentPolicy(ctx context.Context, engine policy.Engine, input AgentExecutionInput, logger *zap.Logger) (*policy.Decision, error) {
+	if engine == nil {
+		return &policy.Decision{
+			Allow:  false,
+			Reason: "policy engine not initialized",
+		}, nil
+	}
+
 	// Get environment from active policy engine configuration for consistency
 	environment := "dev"
-	policyEngineMu.RLock()
-	engine := policyEngine
-	policyEngineMu.RUnlock()
-
-	if engine != nil && engine.IsEnabled() {
+	if engine.IsEnabled() {
 		if env := engine.Environment(); env != "" {
 			environment = env
 		} else if v := os.Getenv("ENVIRONMENT"); v != "" {
@@ -693,6 +682,86 @@ func evaluateAgentPolicy(ctx context.Context, input AgentExecutionInput, logger 
 	)
 
 	return decision, nil
+}
+
+// enforceAgentPolicy enforces OPA policy before agent execution.
+// Returns (deniedResult, nil) if execution is denied by policy, (nil, err) on evaluation error,
+// or (nil, nil) if execution is permitted.
+func enforceAgentPolicy(ctx context.Context, input AgentExecutionInput, role string, logger *zap.Logger) (*AgentExecutionResult, error) {
+	if logger == nil {
+		logger = zap.L()
+	}
+
+	policyEngineMu.RLock()
+	engine := policyEngine
+	policyEngineMu.RUnlock()
+
+	if engine == nil {
+		logger.Error("Agent execution denied: policy engine not initialized",
+			zap.String("agent_id", input.AgentID),
+			zap.String("session_id", input.SessionID),
+		)
+		policy.RecordEvaluation("deny", "agent_execution", "policy engine not initialized")
+		return &AgentExecutionResult{
+			AgentID: input.AgentID,
+			Role:    role,
+			Success: false,
+			Error:   "denied by policy: policy engine not initialized",
+		}, nil
+	}
+
+	if !engine.IsEnabled() {
+		return nil, nil
+	}
+
+	decision, err := evaluateAgentPolicy(ctx, engine, input, logger)
+	if err != nil {
+		logger.Error("Policy evaluation failed", zap.Error(err))
+		return nil, fmt.Errorf("policy evaluation failed: %w", err)
+	}
+
+	if decision == nil || !decision.Allow {
+		reason := "policy engine returned nil decision"
+		if decision != nil {
+			reason = decision.Reason
+		}
+
+		// OPAEngine.Evaluate already applies ModeDryRun when policies are loaded;
+		// a false decision here means either enforce mode denied the request or
+		// the engine failed closed (e.g., policies failed to load).
+		logger.Warn("Agent execution denied by policy",
+			zap.String("reason", reason),
+			zap.String("agent_id", input.AgentID),
+			zap.String("session_id", input.SessionID),
+			zap.String("mode", string(engine.Mode())),
+		)
+
+		policy.RecordEvaluation("deny", "agent_execution", reason)
+
+		return &AgentExecutionResult{
+			AgentID: input.AgentID,
+			Role:    role,
+			Success: false,
+			Error:   fmt.Sprintf("denied by policy: %s", reason),
+		}, nil // Don't return error to avoid workflow failure, just deny execution
+	}
+
+	policy.RecordEvaluation("allow", "agent_execution", decision.Reason)
+	logger.Debug("Agent execution allowed by policy",
+		zap.String("reason", decision.Reason),
+		zap.String("agent_id", input.AgentID),
+	)
+
+	// Handle approval requirement (future phase)
+	if decision.RequireApproval {
+		logger.Info("Policy requires approval for agent execution",
+			zap.String("agent_id", input.AgentID),
+			zap.String("reason", decision.Reason),
+		)
+		// TODO: Route to human intervention workflow
+	}
+
+	return nil, nil
 }
 
 // executeAgentCore contains the shared logic for executing an agent via gRPC
@@ -798,74 +867,15 @@ func executeAgentCore(ctx context.Context, input AgentExecutionInput, logger *za
 	emitAgentThinkingEvent(ctx, input)
 
 	// Policy check - Phase 0.5: Basic enforcement at agent execution boundary
-	policyEngineMu.RLock()
-	engine := policyEngine
-	policyEngineMu.RUnlock()
-
-	if engine != nil && engine.IsEnabled() {
-		decision, err := evaluateAgentPolicy(ctx, input, logger)
-		if err != nil {
-			logger.Error("Policy evaluation failed", zap.Error(err))
-			return AgentExecutionResult{
-				AgentID: input.AgentID,
-				Role:    role,
-				Success: false,
-				Error:   fmt.Sprintf("policy evaluation error: %v", err),
-			}, fmt.Errorf("policy evaluation failed: %w", err)
-		}
-
-		if !decision.Allow {
-			// Check if we're in dry-run mode - if so, don't block execution
-			if engine != nil && engine.Mode() == policy.ModeDryRun {
-				logger.Info("DRY-RUN: Policy would deny but allowing execution",
-					zap.String("reason", decision.Reason),
-					zap.String("agent_id", input.AgentID),
-					zap.String("session_id", input.SessionID),
-					zap.String("mode", "dry-run"),
-				)
-
-				// Record dry-run divergence metrics
-				policy.RecordEvaluation("dry_run_would_deny", "agent_execution", decision.Reason)
-
-				// Continue execution despite policy denial
-			} else {
-				// Enforce mode - actually block execution
-				logger.Warn("Agent execution denied by policy",
-					zap.String("reason", decision.Reason),
-					zap.String("agent_id", input.AgentID),
-					zap.String("session_id", input.SessionID),
-					zap.String("mode", "enforce"),
-				)
-
-				// Record enforcement metrics
-				policy.RecordEvaluation("deny", "agent_execution", decision.Reason)
-
-				return AgentExecutionResult{
-					AgentID: input.AgentID,
-					Role:    role,
-					Success: false,
-					Error:   fmt.Sprintf("denied by policy: %s", decision.Reason),
-				}, nil // Don't return error to avoid workflow failure, just deny execution
-			}
-		}
-
-		// Record successful evaluation (allow or dry-run)
-		if decision.Allow {
-			policy.RecordEvaluation("allow", "agent_execution", decision.Reason)
-			logger.Debug("Agent execution allowed by policy",
-				zap.String("reason", decision.Reason),
-				zap.String("agent_id", input.AgentID),
-			)
-		}
-
-		// Handle approval requirement (future phase)
-		if decision.RequireApproval {
-			logger.Info("Policy requires approval for agent execution",
-				zap.String("agent_id", input.AgentID),
-				zap.String("reason", decision.Reason),
-			)
-			// TODO: Route to human intervention workflow
-		}
+	if denied, err := enforceAgentPolicy(ctx, input, role, logger); err != nil {
+		return AgentExecutionResult{
+			AgentID: input.AgentID,
+			Role:    role,
+			Success: false,
+			Error:   fmt.Sprintf("policy evaluation error: %v", err),
+		}, err
+	} else if denied != nil {
+		return *denied, nil
 	}
 
 	addr := os.Getenv("AGENT_CORE_ADDR")
@@ -2011,6 +2021,18 @@ func ExecuteAgentWithForcedTools(ctx context.Context, input AgentExecutionInput)
 		input.ToolParameters = nil // Clear so executeAgentCore doesn't re-enter this path
 		zapLogger := zap.L()
 		return executeAgentCore(ctx, input, zapLogger)
+	}
+
+	// Enforce policy before dispatching forced tool execution
+	if denied, err := enforceAgentPolicy(ctx, input, role, zap.L()); err != nil {
+		return AgentExecutionResult{
+			AgentID: input.AgentID,
+			Role:    role,
+			Success: false,
+			Error:   fmt.Sprintf("policy evaluation error: %v", err),
+		}, err
+	} else if denied != nil {
+		return *denied, nil
 	}
 
 	forcedToolCalls := []map[string]interface{}{

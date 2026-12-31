@@ -24,16 +24,29 @@ type TeamActionDecision struct {
 
 // AuthorizeTeamAction evaluates dynamic team actions via the policy engine
 func AuthorizeTeamAction(ctx context.Context, in TeamActionInput) (TeamActionDecision, error) {
-	if policyEngine == nil || !policyEngine.IsEnabled() {
+	policyEngineMu.RLock()
+	engine := policyEngine
+	policyEngineMu.RUnlock()
+
+	if engine == nil {
+		return TeamActionDecision{Allow: false, Reason: "policy engine not initialized"}, nil
+	}
+	if !engine.IsEnabled() {
 		return TeamActionDecision{Allow: true, Reason: "policy engine disabled"}, nil
 	}
 	// Build policy input using existing structure
 	pi := policyInputForTeam(in)
+	if env := engine.Environment(); env != "" {
+		pi.Environment = env
+	}
 	start := time.Now()
-	dec, err := policyEngine.Evaluate(ctx, pi)
+	dec, err := engine.Evaluate(ctx, pi)
 	_ = start // metrics can be added in future; keep function minimal
 	if err != nil {
 		return TeamActionDecision{Allow: false, Reason: err.Error()}, nil
+	}
+	if dec == nil {
+		return TeamActionDecision{Allow: false, Reason: "policy engine returned nil decision"}, nil
 	}
 	return TeamActionDecision{Allow: dec.Allow, Reason: dec.Reason}, nil
 }
