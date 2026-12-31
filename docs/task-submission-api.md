@@ -230,7 +230,7 @@ curl -sS -X POST http://localhost:8080/api/v1/tasks \
     "model_tier": "large",
     "context": {
       "role": "analysis",
-      "prompt_params": {"profile_id": "49598h6e", "current_date": "2025-10-25"}
+      "prompt_params": {"profile_id": "abc12345", "current_date": "2025-10-25"}
     }
   }'
 ```
@@ -277,8 +277,8 @@ curl -sS -X POST http://localhost:8080/api/v1/tasks \
       "role": "analysis",
       "system_prompt": "You are an analyst specializing in web analytics.",
       "prompt_params": {
-        "profile_id": "49598h6e",
-        "aid": "fcb1cd29-9104-47b1-b914-31db6ba30c1a",
+        "profile_id": "abc12345",
+        "aid": "123e4567-e89b-12d3-a456-426614174000",
         "current_date": "2025-10-31"
       },
       "history_window_size": 75,

@@ -926,7 +926,7 @@ func generateOpenAPISpec() map[string]interface{} {
 								"model_tier":                "large",
 								"model_override":            "gpt-5-2025-08-07",
 								"system_prompt":             "You are a concise assistant.",
-								"prompt_params":             map[string]interface{}{"profile_id": "49598h6e", "current_date": "2025-09-01"},
+								"prompt_params":             map[string]interface{}{"profile_id": "abc12345", "current_date": "2025-09-01"},
 								"template":                  "research_summary",
 								"template_version":          "1.0.0",
 								"disable_ai":                true,
